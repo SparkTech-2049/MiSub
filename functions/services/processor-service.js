@@ -28,6 +28,7 @@ import { adaptShadowrocketYaml } from '../modules/subscription/client-profile.js
 import { renderShadowrocketConfig } from '../modules/subscription/render-shadowrocket.js';
 import {
     loadShadowrocketRuleBundle,
+    SHADOWROCKET_RULE_BUNDLE_HEADER,
     usesShadowrocketRuleBundle,
 } from '../modules/subscription/shadowrocket-rule-bundle.js';
 
@@ -239,24 +240,32 @@ export class ProcessorService {
             const ruleBundle = intermediate.shadowrocketRuleBundle
                 ? await loadShadowrocketRuleBundle(ruleBundleContext)
                 : undefined;
-            const content = renderShadowrocketConfig(yaml.load(intermediate.content), {
+            let content = renderShadowrocketConfig(yaml.load(intermediate.content), {
                 ...builtinOptions,
-                ruleBundle,
+                ruleBundle: ruleBundle?.rules,
             });
+            const headers = { ...intermediate.headers };
+            if (intermediate.shadowrocketRuleBundle) {
+                const applied = content.includes(`\n${SHADOWROCKET_RULE_BUNDLE_HEADER}\n`)
+                    ? ruleBundle
+                    : undefined;
+                const diagnostics = {
+                    'X-MiSub-Shadowrocket-Rules': applied ? 'aggregated' : 'local-fallback',
+                    'X-MiSub-Shadowrocket-Rules-Version': applied?.version ?? 'none',
+                    'X-MiSub-Shadowrocket-Rules-Source': applied?.source ?? 'local-fallback',
+                    'X-MiSub-Shadowrocket-Rules-Checked-At': applied?.checkedAt
+                        ? new Date(applied.checkedAt).toISOString()
+                        : 'unknown',
+                };
+                Object.assign(headers, diagnostics);
+                const comments = Object.entries(diagnostics).map(([name, value]) => `# ${name}: ${value}`);
+                content = content.replace('\n', `\n${comments.join('\n')}\n`);
+            }
             return {
                 content,
                 contentType: 'text/plain; charset=utf-8',
                 fileName: `${String(subName || 'MiSub-Shadowrocket').replace(/\.conf$/i, '')}.conf`,
-                headers: {
-                    ...intermediate.headers,
-                    ...(intermediate.shadowrocketRuleBundle && {
-                        'X-MiSub-Shadowrocket-Rules': content.includes(
-                            '\n# Shadowrocket-Rule-Sets v1\n'
-                        )
-                            ? 'aggregated'
-                            : 'local-fallback',
-                    }),
-                },
+                headers,
             };
         }
 

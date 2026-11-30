@@ -1,6 +1,6 @@
 const BUNDLE_URL =
     'https://raw.githubusercontent.com/SparkTech-2049/Shadowrocket-Rule-Sets/refs/heads/main/dist/shadowrocket.rules';
-const BUNDLE_HEADER = '# Shadowrocket-Rule-Sets v1';
+export const SHADOWROCKET_RULE_BUNDLE_HEADER = '# Shadowrocket-Rule-Sets v1';
 const BOOTSTRAP_PATH = '/rules/shadowrocket-bootstrap.txt';
 const CACHE_KEY = 'shadowrocket_public_rule_bundle_v1';
 const REFRESH_INTERVAL = 60 * 60 * 1000;
@@ -26,7 +26,7 @@ export function usesShadowrocketRuleBundle(templateText) {
 
 export function parseShadowrocketRuleBundle(text) {
     const lines = text.trimEnd().split(/\r?\n/);
-    if (lines[0] !== BUNDLE_HEADER || lines.length < 51)
+    if (lines[0] !== SHADOWROCKET_RULE_BUNDLE_HEADER || lines.length < 51)
         throw new Error('Invalid rule bundle header or count');
     const keys = new Set();
     return lines.map((text) => {
@@ -58,6 +58,22 @@ async function readBundleResponse(response) {
     return chunks.join('');
 }
 
+async function bundleSnapshot(text, source, checkedAt) {
+    const rules = parseShadowrocketRuleBundle(text);
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    const version = Array.from(new Uint8Array(digest, 0, 6), (byte) =>
+        byte.toString(16).padStart(2, '0')
+    ).join('');
+    return { rules, version, source, checkedAt };
+}
+
+function currentBundle() {
+    if (lastGood?.source === 'github' && Date.now() >= lastGood.checkedAt + REFRESH_INTERVAL) {
+        return { ...lastGood, source: 'cache' };
+    }
+    return lastGood;
+}
+
 function refreshRuleBundle(kv) {
     if (inFlight) return inFlight;
     inFlight = fetch(BUNDLE_URL, {
@@ -68,11 +84,11 @@ function refreshRuleBundle(kv) {
     })
         .then(readBundleResponse)
         .then(async (text) => {
-            lastGood = parseShadowrocketRuleBundle(text);
-            const updatedAt = Date.now();
-            retryAfter = updatedAt + REFRESH_INTERVAL;
+            const snapshot = await bundleSnapshot(text, 'github', Date.now());
+            lastGood = snapshot;
+            retryAfter = snapshot.checkedAt + REFRESH_INTERVAL;
             try {
-                await kv?.put(CACHE_KEY, `${updatedAt}\n${text}`);
+                await kv?.put(CACHE_KEY, `${snapshot.checkedAt}\n${text}`);
             } catch (error) {
                 console.warn(`[Shadowrocket] Rule snapshot cache write failed: ${error.message}`);
             }
@@ -81,7 +97,7 @@ function refreshRuleBundle(kv) {
         .catch((error) => {
             console.warn(`[Shadowrocket] Using previous or local rules: ${error.message}`);
             retryAfter = Date.now() + 5 * 60 * 1000;
-            return lastGood;
+            return currentBundle();
         })
         .finally(() => {
             inFlight = undefined;
@@ -93,22 +109,22 @@ async function readStoredBundle(kv) {
     const cached = await kv?.get(CACHE_KEY);
     if (!cached || cached.length > MAX_BYTES + 32) return;
     const index = cached.indexOf('\n');
-    const updatedAt = Number(cached.slice(0, index));
-    if (index < 1 || !Number.isFinite(updatedAt) || updatedAt <= 0 || updatedAt > Date.now())
+    const checkedAt = Number(cached.slice(0, index));
+    if (index < 1 || !Number.isFinite(checkedAt) || checkedAt <= 0 || checkedAt > Date.now())
         return;
-    return { rules: parseShadowrocketRuleBundle(cached.slice(index + 1)), updatedAt };
+    return bundleSnapshot(cached.slice(index + 1), 'cache', checkedAt);
 }
 
 export async function loadShadowrocketRuleBundle(context) {
-    if (Date.now() < retryAfter) return lastGood;
+    if (Date.now() < retryAfter) return currentBundle();
     if (!context?.waitUntil || !context.assets?.fetch) return refreshRuleBundle();
 
     if (!lastGood) {
         try {
             const stored = await readStoredBundle(context.kv);
             if (stored && !lastGood) {
-                lastGood = stored.rules;
-                retryAfter = stored.updatedAt + REFRESH_INTERVAL;
+                lastGood = stored;
+                retryAfter = stored.checkedAt + REFRESH_INTERVAL;
             }
         } catch (error) {
             console.warn(`[Shadowrocket] Rule snapshot cache read failed: ${error.message}`);
@@ -117,15 +133,15 @@ export async function loadShadowrocketRuleBundle(context) {
             try {
                 const url = new URL(BOOTSTRAP_PATH, context.origin);
                 const response = await context.assets.fetch(new Request(url));
-                const rules = parseShadowrocketRuleBundle(await readBundleResponse(response));
-                lastGood ??= rules;
+                const snapshot = await bundleSnapshot(await readBundleResponse(response), 'bootstrap');
+                lastGood ??= snapshot;
             } catch (error) {
                 console.warn(`[Shadowrocket] Bootstrap rule asset unavailable: ${error.message}`);
             }
         }
     }
     if (!inFlight && Date.now() >= retryAfter) context.waitUntil(refreshRuleBundle(context.kv));
-    return lastGood;
+    return currentBundle();
 }
 
 export function formatShadowrocketRuleBundle(bundle, managedProxy, existingKeys) {
