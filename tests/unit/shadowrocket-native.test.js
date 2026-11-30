@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { ProcessorService } from '../../functions/services/processor-service.js';
 import yaml from 'js-yaml';
 import {
@@ -139,15 +140,51 @@ describe('Shadowrocket native configuration', () => {
     const context = { assets, kv, origin: 'https://misub.example', waitUntil: (promise) => { refresh = promise; } };
     vi.stubGlobal('fetch', fetch);
     try {
-      const rules = await loadShadowrocketRuleBundle(context);
-      expect(rules.filter(({ key }) => key)).toHaveLength(50);
+      const local = await loadShadowrocketRuleBundle(context);
+      expect(local.rules.filter(({ key }) => key)).toHaveLength(50);
+      expect(local).toMatchObject({
+        source: 'bootstrap',
+        version: createHash('sha256').update(snapshot).digest('hex').slice(0, 12),
+        checkedAt: undefined,
+      });
       expect(assets.fetch.mock.calls[0][0].url).toBe('https://misub.example/rules/shadowrocket-bootstrap.txt');
       expect(fetch).toHaveBeenCalledOnce();
       expect(kv.put).not.toHaveBeenCalled();
       finishFetch(new Response(snapshot + '\nDOMAIN,new.example,PROXY,force-remote-dns'));
       await refresh;
       expect(kv.put).toHaveBeenCalledOnce();
-      expect((await loadShadowrocketRuleBundle(context)).filter(({ key }) => key)).toHaveLength(51);
+      const published = await loadShadowrocketRuleBundle(context);
+      expect(published.rules.filter(({ key }) => key)).toHaveLength(51);
+      expect(published).toMatchObject({ source: 'github', checkedAt: expect.any(Number) });
+      expect(published.version).not.toBe(local.version);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps the version and last successful check from an existing snapshot when refresh fails', async () => {
+    vi.resetModules();
+    const { loadShadowrocketRuleBundle } = await import(
+      '../../functions/modules/subscription/shadowrocket-rule-bundle.js'
+    );
+    const snapshot = ['# Shadowrocket-Rule-Sets v1', ...Array.from({ length: 50 }, (_, i) =>
+      `DOMAIN,cache${i}.example,PROXY,force-remote-dns`
+    )].join('\n');
+    const checkedAt = Date.now() - 2 * 60 * 60 * 1000;
+    const version = createHash('sha256').update(snapshot).digest('hex').slice(0, 12);
+    const assets = { fetch: vi.fn() };
+    const kv = { get: vi.fn(async () => `${checkedAt}\n${snapshot}`), put: vi.fn() };
+    const waitUntil = vi.fn();
+    const context = { assets, kv, waitUntil };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
+    try {
+      const loaded = await loadShadowrocketRuleBundle(context);
+      expect(loaded).toMatchObject({ source: 'cache', version, checkedAt });
+      expect(waitUntil).toHaveBeenCalledOnce();
+      await waitUntil.mock.calls[0][0];
+      expect(await loadShadowrocketRuleBundle(context)).toBe(loaded);
+      expect(assets.fetch).not.toHaveBeenCalled();
+      expect(kv.put).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -178,6 +215,14 @@ describe('Shadowrocket native configuration', () => {
       expect(fetch).toHaveBeenCalledTimes(1);
       expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ redirect: 'manual' }));
       expect(output.headers['X-MiSub-Shadowrocket-Rules']).toBe('aggregated');
+      const version = createHash('sha256').update(bundle).digest('hex').slice(0, 12);
+      expect(output.headers['X-MiSub-Shadowrocket-Rules-Version']).toBe(version);
+      expect(output.headers['X-MiSub-Shadowrocket-Rules-Source']).toBe('github');
+      const checkedAt = output.headers['X-MiSub-Shadowrocket-Rules-Checked-At'];
+      expect(new Date(checkedAt).toISOString()).toBe(checkedAt);
+      expect(output.content).toContain(`# X-MiSub-Shadowrocket-Rules-Version: ${version}`);
+      expect(output.content).toContain('# X-MiSub-Shadowrocket-Rules-Source: github');
+      expect(output.content).toContain(`# X-MiSub-Shadowrocket-Rules-Checked-At: ${checkedAt}`);
       expect(output.content).toContain('DOMAIN-SUFFIX,chatgpt.com,OpenAI-US,force-remote-dns');
       expect(output.content).not.toContain('DOMAIN-SUFFIX,chatgpt.com,DIRECT');
       const added = 'DOMAIN,site0.example,MiSub 默认代理,force-remote-dns';
@@ -185,6 +230,18 @@ describe('Shadowrocket native configuration', () => {
       expect(output.content.indexOf(added)).toBeLessThan(output.content.indexOf('FINAL,DIRECT'));
       expect(() => parseShadowrocketRuleBundle(`${bundle}\n[MITM]`)).toThrow();
       expect(() => parseShadowrocketRuleBundle(`${bundle}\n${entries[0]}`)).toThrow();
+
+      const fallback = await ProcessorService.renderOutput({
+        ...custom,
+        storageAdapter: { get: async () => [{
+          ...template, content: template.content.replace('MATCH,DIRECT', 'MATCH,PROXY'),
+        }] },
+      });
+      expect(fallback.headers['X-MiSub-Shadowrocket-Rules']).toBe('local-fallback');
+      expect(fallback.headers['X-MiSub-Shadowrocket-Rules-Version']).toBe('none');
+      expect(fallback.headers['X-MiSub-Shadowrocket-Rules-Source']).toBe('local-fallback');
+      expect(fallback.headers['X-MiSub-Shadowrocket-Rules-Checked-At']).toBe('unknown');
+      expect(fallback.content).not.toContain(added);
     } finally {
       vi.unstubAllGlobals();
     }
