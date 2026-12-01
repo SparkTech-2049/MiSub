@@ -17,6 +17,10 @@ const REGIONS = [
 ];
 
 const countryNames = new Intl.DisplayNames(['zh-Hans'], { type: 'region' });
+const nodeNameCollator = new Intl.Collator('zh-Hans-CN-u-co-pinyin', {
+  sensitivity: 'base',
+  numeric: true,
+});
 const flagPattern = /^([\u{1F1E6}-\u{1F1FF}]{2})\s*/u;
 const shortRegions = { HK: '香港', MO: '澳门' };
 const multiplierPattern = /(?:^|[-\s✨])(\d+(?:\.\d+)?\s*(?:x|×|倍))\s*[-–—]?\s*$/iu;
@@ -96,10 +100,11 @@ export function manualProxyKeys(sources = []) {
         typeof source.url === 'string' &&
         !/^https?:\/\//i.test(source.url)
     )
-    .sort(
-      (a, b) =>
-        Number(/洛杉矶|los\s*angeles/i.test(b.name || '')) -
-        Number(/洛杉矶|los\s*angeles/i.test(a.name || ''))
+    .sort((a, b) =>
+      nodeNameCollator.compare(
+        (a.name || '').trim().replace(flagPattern, ''),
+        (b.name || '').trim().replace(flagPattern, '')
+      )
     )
     .flatMap((source) => urlsToClashProxies([source.url], { addFlagEmoji: false }).map(identity));
 }

@@ -286,6 +286,26 @@ describe('Shadowrocket native configuration', () => {
     expect(new Set(sorted)).toEqual(new Set(raw.split('\n')));
   });
 
+  it('orders manual nodes by pinyin before airport nodes, ignoring leading flags', () => {
+    const sanJose = `trojan://sj@sj.example.com:443#${encodeURIComponent('🇺🇸 圣何塞')}`;
+    const losAngeles = `trojan://la@la.example.com:443#${encodeURIComponent('洛杉矶')}`;
+    const beijing = `trojan://bj@bj.example.com:443#${encodeURIComponent('🇨🇳 北京')}`;
+    const airport = 'trojan://airport@airport.example.com:443#US-01';
+    const preferred = manualProxyKeys([
+      { name: '🇺🇸 圣何塞', url: sanJose },
+      { name: '洛杉矶', url: losAngeles },
+      { name: '🇨🇳 北京', url: beijing },
+    ]);
+    const nodeList = [airport, sanJose, losAngeles, beijing].join('\n');
+
+    expect(sortShadowrocketNodeList(nodeList, preferred).trim().split('\n')).toEqual([
+      beijing,
+      losAngeles,
+      sanJose,
+      airport,
+    ]);
+  });
+
   it('preserves SS credentials and rejects unimplemented fields or ambiguous credentials', () => {
     expect(
       renderShadowrocketProxy({
