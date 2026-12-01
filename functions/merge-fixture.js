@@ -1,6 +1,8 @@
+import { UNIFIED_POLICY_TEMPLATE } from './modules/subscription/unified-policy-template.js';
 import { onRequest as handle } from './[[path]].js';
 const values = new Map(Object.entries({
-  worker_settings_v1: JSON.stringify({mytoken:'fixture', enableTrafficNode:false, enableAccessLog:false, transformConfigMode:'preset', transformConfig:'builtin:unified_proxy_management'}),
+  worker_settings_v1: JSON.stringify({mytoken:'fixture', enableTrafficNode:false, enableAccessLog:false, transformConfigMode:'custom_template', transformConfig:'custom:trial'}),
+  misub_rule_templates_v1: JSON.stringify([{id:'trial',content:UNIFIED_POLICY_TEMPLATE.replace('[MiSub]', '[MiSub]\nshadowrocket-rule-bundle = true').replace('MATCH,PROXY','MATCH,DIRECT')}]),
   misub_subscriptions_v1: JSON.stringify([{id:'dummy',name:'US-Test',url:'trojan://sample@node.example:443#US-Test',enabled:true}]),
 }));
 export async function onRequest(context) {
