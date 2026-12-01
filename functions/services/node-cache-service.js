@@ -117,7 +117,8 @@ export async function setCache(
     cacheKey,
     nodes,
     sources = [],
-    maxAge = CACHE_CONFIG.MAX_AGE
+    maxAge = CACHE_CONFIG.MAX_AGE,
+    flags = null
 ) {
     try {
         const nodeCount = nodes.split('\n').filter((line) => line.trim()).length;
@@ -153,6 +154,9 @@ export async function setCache(
             timestamp: Date.now(),
             nodeCount,
             sources,
+            // 记录生成这份缓存时的行为开关（目前只有“流量/到期伪节点”），
+            // 命中缓存时与当前设置比对，避免关掉开关后仍返回旧伪节点。
+            ...(flags ? { flags } : {}),
         };
 
         // 计算 TTL（秒）。

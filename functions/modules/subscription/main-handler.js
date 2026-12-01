@@ -5,6 +5,7 @@ import {
     migrateConfigSettings,
     formatBytes,
     migrateProfileIds,
+    migrateProfileLinkIds,
     base64EncodeUtf8,
 } from '../utils.js';
 import { generateCombinedNodeList } from '../../services/subscription-service.js';
@@ -24,9 +25,15 @@ import {
     isLikelyPartialAggregateNodeList,
 } from '../../services/node-cache-service.js';
 import { resolveRequestContext } from './request-context.js';
+import { resolvePublicProfile } from './profile-resolver.js';
 import { resolveNodeListWithCache } from './cache-manager.js';
 import { ProcessorService } from '../../services/processor-service.js';
 import { logAccessSuccess, shouldSkipLogging as shouldSkipAccessLog } from './access-logger.js';
+import {
+    isNodePersistenceEnabled,
+    maybeContinueBackfill,
+    maybeRefreshDueNodes,
+} from '../../services/node-persistence-service.js';
 import {
     isBrowserAgent,
     determineTargetFormat,
@@ -64,8 +71,16 @@ function maskSensitiveLogValue(value) {
 const PROFILE_DOWNLOAD_COUNT_PREFIX = 'misub_profile_download_count_';
 const SHADOWROCKET_PROFILE_CACHE_MAX_AGE = 72 * 60 * 60 * 1000;
 
+// [Fix] 计数 key 恒定使用内部主键：改自定义 ID、重置链接都不会让统计掉档
 function getProfileDownloadCountKey(profile) {
-    return `${PROFILE_DOWNLOAD_COUNT_PREFIX}${profile.customId || profile.id}`;
+    return `${PROFILE_DOWNLOAD_COUNT_PREFIX}${profile.id}`;
+}
+
+// 优先走行级写入；D1 上直接 put(KV_KEY_PROFILES) 会写进 legacy 'main' 行，与行级数据打架
+function persistProfiles(storageAdapter, profiles) {
+    return typeof storageAdapter.putAllProfiles === 'function'
+        ? storageAdapter.putAllProfiles(profiles)
+        : storageAdapter.put(KV_KEY_PROFILES, profiles);
 }
 
 function buildTemplateProxyBlock(nodeList) {
@@ -200,6 +215,19 @@ function buildUserInfoHeaderFromSubscriptions(context, subscriptions, profileExp
         : null;
 }
 
+// [RFC 6266 / RFC 5987] Standardized Content-Disposition
+// filename: ASCII-only fallback, filename*: UTF-8 encoded
+function buildContentDispositionHeader(subName) {
+    const safeSubName = String(subName || 'MiSub');
+    const asciiSubName = safeSubName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '\\"');
+    const encodedSubName = encodeURIComponent(safeSubName)
+        .replace(/'/g, '%27')
+        .replace(/\(/g, '%28')
+        .replace(/\)/g, '%29')
+        .replace(/\*/g, '%2A');
+    return `attachment; filename="${asciiSubName}"; filename*=utf-8''${encodedSubName}`;
+}
+
 function resolveNotificationExpireDate(profileExpiresAt, mergedExpireTimestamp = 0) {
     let date = profileExpiresAt ? new Date(profileExpiresAt) : null;
     if (!date || Number.isNaN(date.getTime())) {
@@ -286,7 +314,7 @@ export function resolveTemplateUrl(mode, value, fallbackUrl = '') {
     }
     if (normalizedMode === 'preset' || normalizedMode === 'custom') return normalizedValue;
 
-    return normalizedValue;
+    return normalizedValue || normalizedFallback;
 }
 
 export function resolveTemplateSource(value) {
@@ -609,12 +637,13 @@ export async function handleMisubRequest(context) {
     const settings = settingsData || {};
 
     // 自动迁移旧版 profile ID（去除 'profile_' 前缀）
-    if (migrateProfileIds(allProfiles)) {
-        storageAdapter
-            .put(KV_KEY_PROFILES, allProfiles)
-            .catch((err) =>
-                console.error('[Migration] Failed to persist migrated profile IDs:', err)
-            );
+    // 并为存量订阅组补齐 linkId（= 原 id），保证升级后旧订阅链接不断
+    const profileIdsMigrated = migrateProfileIds(allProfiles);
+    const profileLinkIdsMigrated = migrateProfileLinkIds(allProfiles);
+    if (profileIdsMigrated || profileLinkIdsMigrated) {
+        persistProfiles(storageAdapter, allProfiles).catch((err) =>
+            console.error('[Migration] Failed to persist migrated profile IDs:', err)
+        );
     }
     // 关键：我们在这里定义了 `config`，后续都应该使用它
     const config = migrateConfigSettings({ ...defaultSettings, ...settings });
@@ -699,9 +728,8 @@ export async function handleMisubRequest(context) {
                 new Response('Not Found', { status: 404 })
             );
         }
-        currentProfile = allProfiles.find(
-            (p) => (p.customId && p.customId === profileIdentifier) || p.id === profileIdentifier
-        );
+        // [Fix #538] 公开入口：customId > linkId；主键 id 不再参与路由
+        currentProfile = resolvePublicProfile(allProfiles, profileIdentifier);
         initEngineFlags(currentProfile);
         const profile = currentProfile;
         if (profile && profile.enabled) {
@@ -852,7 +880,11 @@ export async function handleMisubRequest(context) {
                 }
             }
         } else {
-            return new Response('Profile not found or disabled', { status: 404 });
+            // [伪装加固] 与未授权的 SPA 路由保持一致，避免裸文本 404 暴露服务存在
+            return (
+                createDisguiseResponse(settings?.disguise, request.url) ||
+                new Response('Not Found', { status: 404 })
+            );
         }
     } else {
         // [修正] 使用 config 變量
@@ -911,8 +943,9 @@ export async function handleMisubRequest(context) {
         // Use the flag set earlier
         prependedContentForSubconverter = ''; // Expired node is now in targetMisubs
     } else {
-        // Otherwise, add traffic and expiration info nodes if enabled.
-        if (config.enableTrafficNode !== false) {
+        // 只有显式开启才注入伪节点：undefined / 缺失一律按关闭处理，
+        // 避免老设置或异常数据导致关掉开关后仍出现「流量剩余 / 到期时间」。
+        if (config.enableTrafficNode === true) {
             const totalUserInfo = mergeSubscriptionUserInfo(context, targetMisubs);
             const profileExpireTimestamp = currentProfile?.expiresAt
                 ? Math.floor(new Date(currentProfile.expiresAt).getTime() / 1000)
@@ -981,6 +1014,14 @@ export async function handleMisubRequest(context) {
             resolvedGlobalLevel;
     }
 
+    // 按请求方地理位置决定规则源下载链路：国内走 gh-proxy 加速，国外直连 GitHub。
+    // Cloudflare 生产环境始终提供 request.cf.country；缺失（本地开发等）时按国内处理，
+    // gh-proxy 对国外请求同样可用，仅多一跳代理。
+    const clientCountryCode = String(
+        request.cf?.country || request.headers.get('CF-IPCountry') || ''
+    ).toUpperCase();
+    const isChinaClient = clientCountryCode ? clientCountryCode === 'CN' : true;
+
     // === 缓存机制：快速响应客户端请求 ===
     const cacheKey = generateCacheKey(
         profileIdentifier ? 'profile' : 'token',
@@ -1025,17 +1066,13 @@ export async function handleMisubRequest(context) {
                 asn: request.cf?.asn,
             },
             format: targetFormat,
-            token: profileIdentifier ? profileIdentifier : token,
-            type: profileIdentifier ? 'profile' : 'token',
+            // [Fix] 日志归属用内部主键：换自定义 ID / 重置链接都不会让历史记录“换人”
+            token: currentProfile ? currentProfile.id : token,
+            type: currentProfile ? 'profile' : 'token',
             domain,
         };
 
-        const activeProfile = profileIdentifier
-            ? allProfiles.find(
-                  (p) =>
-                      (p.customId && p.customId === profileIdentifier) || p.id === profileIdentifier
-              )
-            : null;
+        const activeProfile = currentProfile;
 
         // 设置优先级：订阅组设置 > 全局设置 > 内置默认值
         // prefixSettings 回退逻辑
@@ -1147,13 +1184,18 @@ export async function handleMisubRequest(context) {
         // 仅在至少一个订阅源真正从远程拉取成功时才刷新缓存时间
         // 如果没有 HTTP 订阅源（纯手动节点/过期订阅组），则始终写入缓存
         const stats = context.generationStats;
+        if (isNodePersistenceEnabled(env, config)) {
+            // 持久化模式不在聚合缓存写入结果：下一次请求必须重新读 D1 快照。
+            return freshNodes;
+        }
         if (!stats?.sourceCount || stats.upstreamSuccessCount > 0) {
             const cacheSaved = await setCache(
                 storageAdapter,
                 cacheKey,
                 freshNodes,
                 sourceNames,
-                maxCacheAge
+                maxCacheAge,
+                { trafficNodes: config.enableTrafficNode === true }
             );
             const freshNodeCount = freshNodes.split('\n').filter((line) => line.trim()).length;
             const existingCache = cacheSaved ? null : await storageAdapter.get(cacheKey);
@@ -1196,15 +1238,29 @@ export async function handleMisubRequest(context) {
             (sub) => sub?.enabled && typeof sub?.url === 'string' && !sub.url.startsWith('http')
         ).length;
 
+    // D1 节点持久化模式：输出必须反映快照的最新状态，聚合缓存会额外引入最多 12 小时的陈旧窗口，
+    // 因此直接重建（重建只读 D1 快照，不请求机场）。
+    const persistenceEnabled = isNodePersistenceEnabled(env, config);
+    if (persistenceEnabled) {
+        maybeRefreshDueNodes(context, targetMisubs, { reason: 'subscription' }).catch((error) => {
+            console.warn('[NodePersistence] due refresh check failed:', error?.message || error);
+        });
+        maybeContinueBackfill(context, { requestUrl: request.url }).catch((error) => {
+            console.warn('[NodePersistence] backfill continue failed:', error?.message || error);
+        });
+    }
+
     let { combinedNodeList, cacheHeaders } = await resolveNodeListWithCache({
         storageAdapter,
         cacheKey,
-        forceRefresh,
+        forceRefresh: forceRefresh || persistenceEnabled,
         refreshNodes,
         context,
         targetMisubsCount: targetMisubs.length,
         expectedNodeCount: expectedRemoteNodeCount,
         maxCacheAge,
+        // 让聚合缓存按「是否注入伪节点」区分，开关一变旧缓存立即失效。
+        cacheFlags: { trafficNodes: config.enableTrafficNode === true },
     });
 
     console.log(`[MiSub Nodes] Count/Length: ${combinedNodeList ? combinedNodeList.length : 0}`);
@@ -1292,6 +1348,7 @@ export async function handleMisubRequest(context) {
                         url.searchParams.get('dnsMode') ||
                         config.dnsMode ||
                         'clean',
+                    isChinaClient,
                 };
                 const rendered = await ProcessorService.renderOutput({
                     targetFormat,
@@ -1400,12 +1457,22 @@ export async function handleMisubRequest(context) {
         } else {
             contentToEncode = combinedNodeList;
         }
+        const userInfoHeader = buildUserInfoHeaderFromSubscriptions(
+            context,
+            targetMisubs,
+            currentProfile?.expiresAt
+        );
         const headers = {
+            'Content-Disposition': buildContentDispositionHeader(subName),
             'Content-Type': 'text/plain; charset=utf-8',
             'Cache-Control': 'no-store, no-cache',
         };
         if (isShadowrocketNodeFeed) {
             headers['Profile-Title'] = `base64:${base64EncodeUtf8(`${subName} 节点`)}`;
+        }
+        if (userInfoHeader) {
+            headers['Subscription-Userinfo'] = userInfoHeader;
+            headers['Profile-Update-Interval'] = String(config.UpdateInterval || 24);
         }
         Object.entries(cacheHeaders).forEach(([key, value]) => {
             headers[key] = value;
@@ -1438,6 +1505,7 @@ export async function handleMisubRequest(context) {
                     targetFormat,
                     token,
                     profileIdentifier,
+                    profileId: currentProfile?.id,
                     subName,
                     domain,
                 });
@@ -1479,6 +1547,7 @@ export async function handleMisubRequest(context) {
             url.searchParams.get('dnsMode') ||
             config.dnsMode ||
             'clean',
+        isChinaClient,
     };
 
     const managedConfigUrl = buildManagedConfigUrl(request.url);
@@ -1539,18 +1608,8 @@ export async function handleMisubRequest(context) {
 
             const isJson = targetFormat === 'singbox' || targetFormat === 'sing-box';
 
-            // [RFC 6266 / RFC 5987] Standardized Content-Disposition
-            // filename: ASCII-only fallback, filename*: UTF-8 encoded
-            const downloadName = resultFileName || subName;
-            const asciiSubName = downloadName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '\\"');
-            const encodedSubName = encodeURIComponent(downloadName)
-                .replace(/'/g, '%27')
-                .replace(/\(/g, '%28')
-                .replace(/\)/g, '%29')
-                .replace(/\*/g, '%2A');
-
             const responseHeaders = new Headers({
-                'Content-Disposition': `attachment; filename="${asciiSubName}"; filename*=utf-8''${encodedSubName}`,
+                'Content-Disposition': buildContentDispositionHeader(resultFileName || subName),
                 'Content-Type': contentType || 'text/plain; charset=utf-8',
                 'Cache-Control': 'no-store, no-cache',
                 'X-MiSub-Mode': `builtin-${targetFormat}`,
@@ -1588,6 +1647,7 @@ export async function handleMisubRequest(context) {
                         targetFormat: `builtin-${targetFormat}`,
                         token,
                         profileIdentifier,
+                        profileId: currentProfile?.id,
                         subName,
                         domain,
                     });
@@ -1614,6 +1674,7 @@ export async function handleMisubRequest(context) {
     }
 
     const base64Headers = {
+        'Content-Disposition': buildContentDispositionHeader(subName),
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-store, no-cache',
     };

@@ -6,6 +6,7 @@
         shadowrocketConfigUrl as buildShadowrocketConfigUrl,
         shadowrocketQrPayload,
     } from '../../utils/shadowrocket-links.js';
+    import { getProfileShareIdentifier } from '@/utils/profile-link.js';
 
     const props = defineProps({
         show: Boolean,
@@ -59,7 +60,7 @@
     const getSubscriptionUrl = () => {
         if (!props.profile) return '';
         const token = props.profileToken || 'profiles';
-        const identifier = props.profile.customId || props.profile.id;
+        const identifier = getProfileShareIdentifier(props.profile);
         return `${window.location.origin}/${token}/${identifier}`;
     };
 

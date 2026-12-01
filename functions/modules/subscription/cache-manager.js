@@ -47,10 +47,20 @@ export async function resolveNodeListWithCache({
     targetMisubsCount,
     expectedNodeCount = 0,
     maxCacheAge,
+    cacheFlags = null,
 }) {
     const { data: cachedData, status: cacheStatus } = forceRefresh
         ? { data: null, status: 'miss' }
         : await getCache(storageAdapter, cacheKey, maxCacheAge);
+
+    // 行为开关变化（例如关闭「流量与到期时间节点」）后，旧缓存里的伪节点必须失效。
+    const flagsMismatch =
+        Boolean(cachedData) &&
+        Boolean(cacheFlags) &&
+        JSON.stringify(cachedData.flags ?? { trafficNodes: /@127\.0\.0\.1(?::443)?(?:[/?#]|$)/im.test(cachedData.nodes || '') }) !== JSON.stringify(cacheFlags);
+    if (flagsMismatch) {
+        console.info(`[Cache] Ignoring cache ${cacheKey} because render flags changed`);
+    }
 
     let combinedNodeList;
     let cacheHeaders = {};
@@ -59,7 +69,7 @@ export async function resolveNodeListWithCache({
         (isCacheFarBelowExpected(cachedData, expectedNodeCount) ||
             isLikelyPartialAggregateNodeList(cachedData.nodes));
     const canUseCachedData =
-        cachedData && hasUsableCachedNodes(cachedData) && !cacheLooksIncomplete;
+        cachedData && hasUsableCachedNodes(cachedData) && !cacheLooksIncomplete && !flagsMismatch;
 
     if (cacheLooksIncomplete) {
         console.warn(
